@@ -24,7 +24,7 @@
 
 'use strict';
 
-import { readfile, realpath, dirname, basename, lsdir, access, popen, lstat } from 'fs';
+import { readfile, realpath, dirname, basename, lsdir, access, popen, lstat, mkdir, unlink, rename, open } from 'fs';
 import { cursor } from 'uci';
 import { statvfs } from 'luci.core';
 import { isnan } from 'math';
@@ -80,8 +80,9 @@ function read_config() {
 			/* optional netprobe target overrides (must stay http(s) URLs) */
 			if (s.probe_cn != null && match(`${s.probe_cn}`, /^https?:\/\//))
 				cfg.probe_cn = `${s.probe_cn}`;
-			if (s.probe_intl != null && match(`${s.probe_intl}`, /^https?:\/\//))
-				cfg.probe_intl = `${s.probe_intl}`;
+			if (s.probe_intl != null) cfg.probe_intl = `${s.probe_intl}`;
+			if (s.probe_cn_backup != null) cfg.probe_cn_backup = `${s.probe_cn_backup}`;
+			if (s.probe_intl_backup != null) cfg.probe_intl_backup = `${s.probe_intl_backup}`;
 		});
 	}
 	catch (e) {
@@ -1379,26 +1380,33 @@ const CURL_EXIT_REASONS = {
 //   { ok: true, ms, ip, code }                    on success
 //   { ok: false, reason, exitcode, stage, ms }    on failure
 function netprobe_run(targets) {
-	const urls = [ targets.cn, targets.intl ];
+	const urls = values(targets);
 	// lightweight per-URL write-out: one line per URL (curl emits the
 	// -w block once per URL in --parallel mode), fields separated so we
 	// can split them without a JSON parser tripwire (the full %{json}
 	// blob embeds the whole peer certificate - huge and fragile).
-	const WF = 'URL=%{url_effective} IP=%{remote_ip} CODE=%{http_code} NL=%{time_namelookup} CT=%{time_connect} AC=%{time_appconnect} TT=%{time_total} ERR=%{errormsg} EC=%{exitcode}\\n';
+	const WF = 'URL=%{url_effective} IDX=%{urlnum} IP=%{remote_ip} CODE=%{http_code} NL=%{time_namelookup} CT=%{time_connect} AC=%{time_appconnect} TT=%{time_total} ERR=%{errormsg} EC=%{exitcode}\\n';
 	/* one -o per URL: in --parallel mode -o applies to the NEXT url only,
 	 * a single /dev/null would let the second body leak to stdout */
-	const cmd = `${CURL} -s -o /dev/null -o /dev/null -w '${WF}' --parallel --parallel-max 2 --connect-timeout 4 -m 8 ${join(' ', urls)}`;
+	const args = map(urls, (url) => `-o /dev/null --url '${url}'`);
+	const cmd = `${CURL} --globoff -s -w '${WF}' --parallel --parallel-max 2 --connect-timeout 4 -m 8 ${join(' ', args)}`;
+
+	const executor_failed = (reason) => {
+		const failed = {};
+		for (let side, url in targets)
+			failed[side] = { ok: false, target: url, executor_error: true, reason: reason };
+		return failed;
+	};
+	if (access(CURL, 'x') !== true) return executor_failed('no-curl');
 
 	let out = '';
-	let rc = null;
-
 	try {
 		const fd = popen(`${cmd} 2>&1`);
 		out = fd.read('all') ?? '';
-		rc = fd.close();
+		fd.close();
 	}
 	catch (e) {
-		return { cn: { ok: false, reason: `探测执行失败：${e}` }, intl: { ok: false, reason: `探测执行失败：${e}` } };
+		return executor_failed(`探测执行失败：${e}`);
 	}
 
 	// parse one "KEY=VALUE ..." record per line. ERR (curl errormsg) may
@@ -1442,29 +1450,29 @@ function netprobe_run(targets) {
 		push(parsed, rec);
 	}
 
-	// match records back to the requested urls: exact first, then
-	// scheme+host prefix, so a http->https redirect still lands
-	const mkResult = (url, want) => {
+	// curl urlnum is a stable transfer index, even for duplicate URLs.
+	const mkResult = (url, idx) => {
 		let j = null;
-
-		for (let p in parsed)
-			if (p.URL == url || `${p.URL}/` == url || url == `${p.URL}/`)
-				j = p;
-
-		if (j == null)
-			for (let p in parsed)
-				if (index(p.URL ?? '', want.host) >= 0)
-					j = p;
-
-		if (j == null)
-			return { ok: false, reason: '无探测结果', exitcode: rc };
+		for (let rec in parsed)
+			if (rec.IDX == `${idx}`) {
+				if (j != null) return { ok: false, executor_error: true, reason: '重复探测结果' };
+				j = rec;
+			}
+		if (j == null || !match(j.EC ?? '', /^[0-9]+$/) || !match(j.CODE ?? '', /^[0-9]{1,3}$/))
+			return { ok: false, executor_error: true, reason: '无有效探测结果' };
 
 		const ec = int(j.EC ?? -1);
 		const code = int(j.CODE ?? 0);
 		const tt = +j.TT ?? 0;
+		// Curl 77 is a local CA file problem, not a failed remote TLS handshake.
+		const transport = index([5, 6, 7, 28, 35, 47, 51, 52, 55, 56, 60, 90, 92, 95], ec) >= 0;
+		const http = code >= 100 && code <= 599;
+		if ((!transport && !(http && (ec == 0 || ec == 22))) || (code != 0 && !http))
+			return { ok: false, executor_error: true, target: url, code: code, exitcode: ec,
+				reason: CURL_EXIT_REASONS[ec] ?? '探测工具未返回有效传输结果' };
 
 		if (ec == 0 && code >= 200 && code < 400)
-			return { ok: true, ms: int(tt * 1000), ip: j.IP, code: code };
+			return { ok: true, target: url, ms: int(tt * 1000), ip: j.IP, code: code, exitcode: ec, http_received: true, timing: { dns: +j.NL, connect: +j.CT, tls: +j.AC, total: tt } };
 
 		// failure: name the phase from the timing ladder
 		const nl = +j.NL ?? 0;
@@ -1483,38 +1491,146 @@ function netprobe_run(targets) {
 
 		return {
 			ok: false,
+			target: url,
+			code: code,
+			http_received: code > 0,
+			timing: { dns: nl, connect: ct, tls: ac, total: tt },
 			reason: j.ERR ? (`${base}：${j.ERR}`) : base,
 			exitcode: ec,
-			stage: stage,
+			stage: code > 0 ? 'http' : stage,
 			ms: int(tt * 1000),
 			ip: (j.IP ?? '') || null
 		};
 	};
 
-	function hostOf(url) {
-		const m = match(`${url}`, /^https?:\/\/([^\/]+)/);
-
-		return m ? m[1] : `${url}`;
+	const result = {};
+	let idx = 0;
+	for (let side, url in targets) {
+		result[side] = mkResult(url, idx++);
+		result[side].target = url;
 	}
-
-	return {
-		cn: mkResult(targets.cn, { host: hostOf(targets.cn) }),
-		intl: mkResult(targets.intl, { host: hostOf(targets.intl) })
-	};
+	return result;
 }
 
+// Ephemeral shared state survives rpcd invocations, never touches UCI/flash.
+const PROBE_BASE = '/tmp/homestatus-netprobe';
+const PROBE_TTL = 15;
+const PROBE_DISPLAY_TTL = 45;
+function probe_runtime_ready() {
+	let dir = lstat(PROBE_BASE);
+	if (!dir) {
+		mkdir(PROBE_BASE, 0700);
+		dir = lstat(PROBE_BASE);
+	}
+	// rpcd runs as root. A verified root-owned directory cannot be replaced by
+	// another user in sticky /tmp. Do not follow links or repair existing paths.
+	return dir?.type == 'directory' && dir.uid == 0 && dir.mode == 0700;
+}
+function probe_url(value, fallback) {
+	// Strict URL allowlist excludes shell syntax, credentials, whitespace and
+	// curl URL globbing. All accepted URLs are also single-quoted in the shell.
+	return type(value) == 'string' && length(value) <= 2048 &&
+		match(value, /^https?:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?([\/\?][A-Za-z0-9._~%\/?:@&=+,-]*)?$/) ? value : fallback;
+}
+function probe_read() {
+	try { return json(readfile(PROBE_BASE + '/cache.json') ?? '{}'); }
+	catch (e) { return {}; }
+}
+function probe_write(response) {
+	// Called only under the lock in the verified private directory. Discard any
+	// stale stage without following it, create exclusively, and publish atomically.
+	const stage = PROBE_BASE + '/cache.new';
+	const data = sprintf('%J', response);
+	unlink(stage);
+	const file = open(stage, 'wx', 0600);
+	if (!file) return false;
+	const complete = file.write(data) == length(data);
+	const closed = file.close();
+	if (complete && closed && rename(stage, PROBE_BASE + '/cache.json')) return true;
+	unlink(stage);
+	return false;
+}
+function probe_reply(response, cached) {
+	const age = now() - response.updated;
+	return { ...response, cached: cached, age: age >= 0 ? age : null,
+		remaining_ttl: age >= 0 ? max(0, PROBE_DISPLAY_TTL - age) : 0 };
+}
+function probe_unknown(reason) {
+	return { ok: false, error: reason, state: 'unknown', updated: now(), result: {
+		cn: { ok: false, state: 'unknown', reason: reason },
+		intl: { ok: false, state: 'unknown', reason: reason }
+	} };
+}
 function netprobe() {
+	if (!probe_runtime_ready()) return probe_unknown('runtime-dir-unavailable');
 	const cfg = read_config();
-
 	const targets = {
-		cn: cfg.probe_cn ?? 'https://www.baidu.com',
-		intl: cfg.probe_intl ?? 'https://www.google.com'
+		cn: probe_url(cfg.probe_cn, 'https://www.baidu.com'),
+		intl: probe_url(cfg.probe_intl, 'https://www.google.com')
 	};
-
-	if (access(CURL, 'x') !== true)
-		return { ok: false, error: 'no-curl', message: `未安装 ${CURL}（opkg install curl）` };
-
-	return { ok: true, ts: now(), targets: targets, result: netprobe_run(targets) };
+	const backups = {
+		cn: probe_url(cfg.probe_cn_backup, 'https://www.jd.com'),
+		intl: probe_url(cfg.probe_intl_backup, 'https://www.cloudflare.com/cdn-cgi/trace')
+	};
+	const signature = sprintf('%J', { version: 2, boot: trim(readfile('/proc/sys/kernel/random/boot_id') ?? ''), targets: targets, backups: backups });
+	function fresh(c) {
+		const age = now() - c.updated;
+		return c.signature == signature && age >= 0 && age < PROBE_TTL && c.result != null;
+	}
+	let previous = probe_read();
+	if (fresh(previous)) return probe_reply(previous, true);
+	// Kernel flock ownership is released automatically on worker death. Never
+	// unlink the lock inode: no stale-owner race or live-lock takeover.
+	const lock = open(PROBE_BASE + '/lock', 'a', 0600);
+	if (!lock) return probe_unknown('lock-open-failed');
+	let locked = false;
+	for (let i = 0; i < 200; i++) {
+		if (lock.lock('xn')) { locked = true; break; }
+		sleep(100);
+		let cached = probe_read();
+		if (fresh(cached)) { lock.close(); return probe_reply(cached, true); }
+	}
+	if (!locked) { lock.close(); return probe_unknown('probe-busy'); }
+	let response;
+	try {
+		previous = probe_read();
+		if (fresh(previous)) response = probe_reply(previous, true);
+		else {
+			let primary = netprobe_run(targets);
+			let needed = {};
+			for (let side in ['cn', 'intl'])
+				if (!primary[side].ok) needed[side] = backups[side];
+			let secondary = length(needed) ? netprobe_run(needed) : {};
+			let result = {};
+			let stamp = now();
+			for (let side in ['cn', 'intl']) {
+				let attempts = [ primary[side] ];
+				if (secondary[side]) push(attempts, secondary[side]);
+				let current = secondary[side]?.ok ? secondary[side] : primary[side];
+				let old = previous.signature == signature ? previous.result?.[side] : null;
+				let genuine = true;
+				let invalid = false;
+				for (let attempt in attempts) {
+					if (attempt.executor_error) invalid = true;
+					if (attempt.executor_error || attempt.http_received || !(attempt.exitcode > 0))
+						genuine = false;
+				}
+				let failures = current.ok || !genuine ? 0 : ((previous.updated <= stamp && stamp - previous.updated <= 90) ? (old?.consecutive_failures ?? 0) : 0) + 1;
+				current.state = current.ok ? 'up' : (invalid ? 'unknown' : (genuine ? (failures >= 2 ? 'down' : 'suspect') : 'suspect'));
+				current.consecutive_failures = failures;
+				current.last_success = current.ok ? stamp : (old?.last_success ?? null);
+				current.updated = stamp;
+				// Copy before attaching attempts: never create a cyclic JSON object.
+				result[side] = { ...current, attempts: attempts };
+			}
+			const observation = { ok: true, ts: stamp, updated: stamp, expires: stamp + PROBE_DISPLAY_TTL,
+				signature: signature, targets: targets, backups: backups, result: result };
+			response = probe_write(observation) ? probe_reply(observation, false) : probe_unknown('cache-write-failed');
+		}
+	}
+	catch (e) { response = probe_unknown(`probe-error: ${e}`); }
+	lock.close();
+	return response;
 }
 
 // ------------------------------------------------------------------ methods ---

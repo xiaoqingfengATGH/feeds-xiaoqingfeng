@@ -253,10 +253,12 @@
 
 		return Promise.all([
 			L.require('rpc'),
-			L.resolveDefault(L.require('fs'), null)
+			L.resolveDefault(L.require('fs'), null),
+			L.require('request')
 		]).then(function(mods) {
 			var rpc = mods[0];
 			var fs = mods[1];
+			var request = mods[2];
 
 			function d(object, method, params, expect) {
 				return rpc.declare({
@@ -291,7 +293,19 @@
 				hsRestart:  d('luci.homestatus', 'restart_app', [ 'payload' ], {}),
 				hsWol:      d('luci.homestatus', 'wol_targets', null, {}),
 				hsWake:     d('luci.homestatus', 'wake', [ 'payload' ], {}),
-				hsNetprobe: d('luci.homestatus', 'netprobe', null, {}),
+				hsNetprobe: function() {
+					// rpc.declare() ignores per-method timeout on this LuCI. Keep
+					// this slow, unbatched call separate from 5s dashboard RPCs.
+					return request.post(rpc.getBaseURL() + '?luci.homestatus.netprobe', {
+						jsonrpc: '2.0', id: Date.now(), method: 'call',
+						params: [ rpc.getSessionID(), 'luci.homestatus', 'netprobe', {} ]
+					}, { timeout: 45000, nobatch: true, credentials: true }).then(function(res) {
+						var reply = res.json();
+						if (!reply || reply.error || !reply.result || reply.result[0] !== 0)
+							throw new Error('netprobe RPC failed');
+						return reply.result[1];
+					});
+				},
 				wifiDevs:   d('iwinfo', 'devices', null, {}),
 				wifiAssoc:  d('iwinfo', 'assoclist', [ 'device' ], {})
 			};
@@ -1254,83 +1268,43 @@
 		return { cls: 'g', text: '正常', dot: 'g' };
 	}
 
-	/* Router-LOCAL dual-path reachability probe, run by the router itself
-	 * (luci.homestatus netprobe RPC: one curl --parallel on the router,
-	 * system resolver + routing table + proxy chain). The admin browser
-	 * is NOT the probe host - a fetch() here would test the admin PC's
-	 * path, not the router's, and a local proxy extension would skew it.
-	 * The RPC returns, per side:
-	 *   { ok: true,  ms, ip, code }
-	 *   { ok: false, reason, exitcode, stage, ms }
-	 * - reason is already human Chinese ("域名解析失败（DNS）" /
-	 *   "连接超时" / "TLS 握手失败" …) built from the curl exit code and
-	 *   the timing ladder (namelookup/connect/appconnect name the phase);
-	 * - stage: 'dns' | 'connect' | 'tls' | null pinpoints where it died.
-	 * Failure only degrades (single-sample browser cache, RPC hiccups);
-	 * a hard red stays reserved for a down line (ubus evidence). */
-	var probe = { pending: true, cn: null, intl: null };
-
+	/* Router-local observations, shared backend rounds and conditional backups.
+	 * RPC/executor failures and expired observations are unknown, never old green. */
+	var probe = { pending: true, cn: null, intl: null, updated: 0, received: 0, age: null, deadline: null, error: null };
 	var probeBusy = false;
+	var probeExpiryTimer = null;
 
 	function internetProbe() {
-		if (probeBusy)
-			return;
-
+		if (probeBusy || document.hidden) return;
 		probeBusy = true;
-
-		/* repaint from the last gathered data as soon as the round settles
-		 * so the KPI flips within one probe cycle, not the next poll */
-		function settle(cn, intl) {
+		function settle(r) {
 			probe.pending = false;
 			probeBusy = false;
-
-			if (cn != null)
-				probe.cn = cn;
-			if (intl != null)
-				probe.intl = intl;
-
-			if (state.mounted && state.lastNorm)
-				render(state.lastNorm);
+			var valid = r && r.ok === true && r.result && Number.isFinite(r.updated) &&
+				Number.isFinite(r.remaining_ttl) && r.remaining_ttl >= 0;
+			probe.cn = valid ? r.result.cn : null;
+			probe.intl = valid ? r.result.intl : null;
+			probe.updated = valid ? r.updated : 0;
+			// Translate the router's remaining lifetime onto the browser's
+			// monotonic clock; router timestamps are for display only.
+			probe.received = valid ? performance.now() : 0;
+			probe.age = valid && Number.isFinite(r.age) && r.age >= 0 ? r.age : null;
+			probe.deadline = valid ? probe.received + Math.min(r.remaining_ttl, 45) * 1000 : null;
+			probe.error = valid ? null : ((r && (r.error || r.message)) || 'RPC 探测失败');
+			if (probeExpiryTimer) window.clearTimeout(probeExpiryTimer);
+			probeExpiryTimer = null;
+			if (valid && r.remaining_ttl > 0) probeExpiryTimer = window.setTimeout(function() {
+				probeExpiryTimer = null;
+				if (state.mounted && state.lastNorm) render(state.lastNorm);
+			}, Math.ceil(Math.max(0, probe.deadline - performance.now())));
+			if (state.mounted && state.lastNorm) render(state.lastNorm);
 		}
-
 		loadApi().then(function(api) {
 			return L.resolveDefault(api.hsNetprobe(), null);
-		}).then(function(r) {
-			/* both sides arrive from ONE router-side curl run; keep the
-			 * previous round's values if the RPC itself failed (rpcd
-			 * restarting, homestatus absent) - better a stale-but-true
-			 * verdict than a false red */
-			if (r == null || r.ok != true || r.result == null) {
-				settle(null, null);
-				return;
-			}
-
-			settle(r.result.cn ?? null, r.result.intl ?? null);
-		}, function() {
-			settle(null, null);
-		});
+		}).then(settle, function() { settle(null); });
 	}
 
-	/* "互联网" KPI answers the user-level question: can traffic actually
-	 * reach the internet right now. Line state alone (wan up + addressed)
-	 * only proves the exit is READY - an upstream outage or a captive
-	 * portal would still look green. So line state is combined with the
-	 * dual live probe (internetProbe): cn (baidu, 'dns' = IP ok/domain
-	 * fail, false = both failed) + intl (google). The VALUE reflects the
-	 * whole picture (user decision):
-	 *   cn ok + intl ok        已接通   green - both paths work
-	 *   exactly one path ok    部分接通 amber - foot names the broken side
-	 *                          (国内-only hints at the proxy chain, 海外-only
-	 *                          at the domestic direct exit/DNS)
-	 *   all probes fail        未接通   amber when the line is ready (one
-	 *                          browser is a single sample - a local proxy
-	 *                          extension must not claim the router down);
-	 *                          DNS 异常 when only the IP-literal answers;
-	 *                          不通 red ONLY when the line itself is down
-	 *                          (hard ubus evidence).
-	 * It deliberately does NOT repeat the per-line WAN details shown in
-	 * the card below (that was the overlap the user called out); the sub
-	 * line only names the path. */
+	/* Transport failures require two genuine rounds; HTTP errors stay suspect. */
 	function inetKpi(d) {
 		var up = !!d.inetUp;
 
@@ -1375,81 +1349,43 @@
 		var footRight = d.sideRouter ? (d.lanNet || null) : null;
 		var v, cls, footTxt, footCls;
 
-		/* helper: one-sided failure detail from the router-local probe.
-		 * probe.cn/.intl hold { ok, reason, exitcode, stage, ms, ip }
-		 * (or null before the first settled round). */
-		function sideDetail(side, label) {
-			var p = probe[side];
-
-			if (p == null || p.ok)
-				return null;
-
-			/* "海外不可达（连接超时：Connection timed out after 4002
-			 * milliseconds）" - the reason is router-side truth, show it */
-			return label + '不可达（' + (p.reason || '未知原因') + '）';
+		var fresh = probe.deadline != null && performance.now() < probe.deadline;
+		var cn = fresh ? probe.cn : null, intl = fresh ? probe.intl : null;
+		if (!cn || !intl || cn.state == 'unknown' || intl.state == 'unknown') {
+			v = probe.pending ? '探测中' : '未知'; cls = footCls = 'm';
+			footTxt = probe.error || (fresh ? '探测结果不完整' : '无新鲜探测结果');
 		}
-
-		if (probe.pending) {
-			/* first round not settled: line semantics + 探测中 marker */
-			v = up ? '已接通' : '不通';
-			cls = up ? 'g' : 'r';
-			footTxt = (up ? '出口链路正常' : '所有出口均不可用') + ' · 探测中';
-			footCls = up ? 'g' : 'r';
+		else if (cn.ok && intl.ok) {
+			v = '已接通'; cls = footCls = 'g'; footTxt = '国内 · 海外均可达';
 		}
-		else if (probe.cn && probe.cn.ok && probe.intl && probe.intl.ok) {
-			/* both ok (intl null cannot happen after settle, defensive) */
-			v = '已接通';
-			cls = 'g';
-			footTxt = '国内 · 海外均可达';
-			footCls = 'g';
+		else if (cn.ok || intl.ok) {
+			v = '部分接通'; cls = footCls = 'w';
+			footTxt = cn.ok ? '国内可达 · 海外探测异常' : '海外可达 · 国内探测异常';
 		}
-		else if (probe.cn && probe.cn.ok) {
-			/* domestic works, overseas dead: proxy chain suspect */
-			v = '部分接通';
-			cls = 'w';
-			footTxt = sideDetail('intl', '海外') || '仅国内可达 · 海外不可达（代理未生效？）';
-			footCls = 'w';
-		}
-		else if (probe.intl && probe.intl.ok) {
-			/* overseas ok but domestic direct broken: odd but real */
-			v = '部分接通';
-			cls = 'w';
-			footTxt = sideDetail('cn', '国内') || '仅海外可达 · 国内直连异常';
-			footCls = 'w';
+		else if (cn.state == 'down' && intl.state == 'down') {
+			v = '不通'; cls = footCls = 'r'; footTxt = '国内 · 海外连续多轮不可达';
 		}
 		else {
-			/* everything failed: name the phase from the router probe */
-			var cnStage = (probe.cn && !probe.cn.ok && probe.cn.stage) ? probe.cn : null;
-			var intlStage = (probe.intl && !probe.intl.ok && probe.intl.stage) ? probe.intl : null;
-
-			if (cnStage && cnStage.stage == 'dns') {
-				v = 'DNS 异常';
-				cls = 'w';
-				footTxt = '线路就绪 · 域名解析失败（' + (cnStage.reason || 'DNS') + '）';
-				footCls = 'w';
-			}
-			else if (up) {
-				v = '未接通';
-				cls = 'w';
-				footTxt = '线路就绪 · 探测均未通过';
-
-				/* name the more specific phase if the router probe has one */
-				if (cnStage || intlStage) {
-					var s = cnStage || intlStage;
-					footTxt = '线路就绪 · ' + (s.reason || '探测未通过');
-				}
-
-				footCls = 'w';
-			}
-			else {
-				v = '不通';
-				cls = 'r';
-				footTxt = '所有出口均不可用';
-				footCls = 'r';
-			}
+			v = '疑似异常'; cls = footCls = 'w'; footTxt = '探测未通过 · 等待后续轮次确认';
 		}
-
-		return kpiCard('互联网', stateValue(v, cls), path, dot(footCls, true), footTxt, footRight);
+		function stamp(t) { return t ? new Date(t * 1000).toLocaleString() : '无'; }
+		var detail = [ '路由器本机探测（非浏览器）',
+			'观测时间：' + stamp(probe.updated),
+			'数据年龄：' + (probe.age != null ? Math.floor(probe.age + (performance.now() - probe.received) / 1000) + ' 秒' : '未知') ];
+		['cn', 'intl'].forEach(function(side) {
+			var p = probe[side];
+			detail.push((side == 'cn' ? '国内' : '海外') + '：' + (fresh && p ? p.state : 'unknown'));
+			if (!p) return;
+			detail.push('连续失败：' + (p.consecutive_failures || 0) + '；最近成功：' + stamp(p.last_success));
+			(p.attempts || []).forEach(function(a, i) {
+				detail.push((i ? '备用：' : '主目标：') + a.target + '；HTTP ' + (a.code || '无响应') +
+					'；curl ' + (a.exitcode == null ? '未知' : a.exitcode) + '；' + (a.ms == null ? '未知' : a.ms) + ' ms' +
+					(a.reason ? '；' + a.reason : ''));
+			});
+		});
+		var card = kpiCard('互联网 · 本机探测', stateValue(v, cls), path, dot(footCls, true), footTxt, footRight);
+		card.setAttribute('title', detail.join('\n'));
+		return card;
 	}
 
 	function renderKpis(d) {

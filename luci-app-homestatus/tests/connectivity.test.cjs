@@ -26,9 +26,10 @@ test('global success colors healthy Internet and generic KPI text and dot after 
  }
  }finally{await browser.close();}
 });
-test('Internet KPI has a dedicated stable scope without changing reachability semantics',async()=>{
- for(const [probe,tone,text] of [[{cn:{ok:true},intl:{ok:true}},'g','已接通'],[{cn:{ok:true},intl:{ok:false}},'w','部分接通'],[{cn:{ok:false},intl:{ok:false}},'w','未接通'],[{},'w','未接通']]){
- const {dom,w,intervals}=await mount({netprobe:{ok:true,result:probe}});
+test('Internet KPI keeps a stable scope for fresh, suspect, down and unknown results',async()=>{
+ const up={ok:true,state:'up'},suspect={ok:false,state:'suspect'},down={ok:false,state:'down'};
+ for(const [probe,tone,text] of [[{cn:up,intl:up},'g','已接通'],[{cn:up,intl:suspect},'w','部分接通'],[{cn:suspect,intl:suspect},'w','疑似异常'],[{cn:down,intl:down},'r','不通'],[{},'m','未知']]){
+ const {dom,w,intervals}=await mount({netprobe:{ok:true,updated:Math.floor(Date.now()/1000),remaining_ttl:45,age:0,result:probe}});
  try {for(let i=0;i<2;i++) {const card=w.document.querySelector('.ngov-kpi-internet');assert.ok(card,'dedicated Internet KPI class missing');assert.equal(card.querySelector('.state').textContent,text);assert.ok(card.querySelector('.state.'+tone));assert.ok(card.querySelector('.ngov-dot.'+tone));assert.equal(w.document.querySelectorAll('.ngov-kpi-internet').length,1);intervals[0].fn();await new Promise(r=>setTimeout(r,30));}}finally{dom.window.close();}
  }
 });

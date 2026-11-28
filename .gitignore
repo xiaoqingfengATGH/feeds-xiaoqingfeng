@@ -1,2 +1,5 @@
 docs/__pycache__/
 docs/artifacts/
+
+# Local HomePublish Lua-store acceptance output.
+/docs/evidence/lua-store/
